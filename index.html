@@ -1,0 +1,62 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ESP32 Car Network</title>
+<style>
+body{margin:0;background:#163021;color:#f5f2e8;font:15px system-ui,sans-serif}.app{max-width:900px;margin:auto;padding:20px}.bar{display:flex;gap:9px;flex-wrap:wrap;align-items:end;margin-bottom:12px}label{display:grid;gap:4px;font-weight:650;font-size:13px}input,select,button{font:inherit;padding:8px;border-radius:7px;border:1px solid #728879}input,select{background:#f5f2e8;color:#183027}button{border:0;background:#f2c84b;color:#25251f;font-weight:800;cursor:pointer}button.danger{background:#e36557;color:#fff}.selected{display:none}.selected.show{display:grid}#status{min-height:19px;font-weight:650}svg{width:100%;display:block;background:#6c9c51;border-radius:12px;margin-top:8px}.edge{fill:none;stroke:#e3ddc9;stroke-width:126}.asphalt{fill:none;stroke:#51565a;stroke-width:118}.lane{fill:none;stroke:#f4cf50;stroke-width:3;stroke-dasharray:14 14}.tree{fill:#387e40;stroke:#286632;stroke-width:2}.car rect{stroke:white;stroke-width:2}.car text{fill:white;font-size:10px;font-weight:bold;text-anchor:middle;dominant-baseline:middle}.car.active rect{stroke:#ffe66b;stroke-width:4}.car.received rect{filter:drop-shadow(0 0 5px #55edc0)}.car.stopped rect{stroke:#ff7165;stroke-width:4;filter:drop-shadow(0 0 5px #ff7165)}.signal{stroke:#5ff0c3;stroke-width:4;stroke-linecap:round}.crash{fill:#e74637;stroke:#ffe07a;stroke-width:3}.crash-label{fill:#fff;font-size:13px;font-weight:800;text-anchor:middle}
+</style></head><body><main class="app">
+<div class="bar"><label>Send from <select id="sender"></select></label><label>Delivery <select id="mode"><option value="all">All cars</option><option value="selected">Selected cars</option></select></label><label id="chosen" class="selected">Recipients <input id="targets" value="2, 5, 8"></label><label>Message <input id="text" value="Road alert"></label><button id="send">Send message</button></div>
+<div class="bar"><label>Accident at <select id="accident"></select></label><button class="danger" id="crash">Trigger accident</button><button id="clear">Clear accident</button></div><div id="status">Connecting to message hub…</div><svg viewBox="0 0 860 480" aria-label="Cars moving in three road lanes"></svg>
+</main><script>
+const svg=document.querySelector('svg'),ns='http://www.w3.org/2000/svg',q=s=>document.querySelector(s),road='M-60 250 C120 100 290 170 430 255 S700 395 920 185',laneOffsets=[-34,0,34],cars=Array.from({length:10},(_,i)=>({id:i+1,lane:i%3,t:(.09+i*.097)%1,v:.000025+(i%3)*.000007,c:['#d85252','#3f7cdb','#e59a35','#9256be','#278b78'][i%5],stopped:false,speedScale:1}));let last=performance.now(),got=new Set(),crashed=null,crashMark,accidentHandled=false,laneChanges=0;
+function E(n,a={}){let x=document.createElementNS(ns,n);for(let k in a)x.setAttribute(k,a[k]);return x}function pathFor(lane){return svg.querySelector('#lane-'+lane)}
+svg.append(E('rect',{width:860,height:480,fill:'#6c9c51'}));[[85,60],[750,65],[785,390],[70,390],[280,350],[400,55],[650,310]].forEach(a=>svg.append(E('circle',{class:'tree',cx:a[0],cy:a[1],r:27})));svg.append(E('path',{class:'edge',d:road}));svg.append(E('path',{class:'asphalt',d:road}));laneOffsets.forEach((offset,i)=>svg.append(E('path',{id:'lane-'+i,class:'lane',d:road,transform:`translate(0 ${offset})`})));
+cars.forEach(c=>{q('#sender').add(new Option('Car '+c.id,c.id));q('#accident').add(new Option('Car '+c.id,c.id));let g=E('g',{class:'car',id:'c'+c.id});g.append(E('rect',{x:-20,y:-11,width:40,height:22,rx:5,fill:c.c}));let t=E('text',{x:0,y:1});t.textContent=c.id;g.append(t);svg.append(g)});q('#sender').value=1;
+function at(c){let p=pathFor(c.lane),l=p.getTotalLength(),a=p.getPointAtLength(c.t*l),b=p.getPointAtLength(((c.t+.005)%1)*l),offset=laneOffsets[c.lane];return{x:a.x,y:a.y+offset,r:Math.atan2(b.y-a.y,b.x-a.x)*180/Math.PI}}
+function draw(){cars.forEach(c=>{let a=at(c),g=q('#c'+c.id);g.setAttribute('transform',`translate(${a.x} ${a.y}) rotate(${a.r})`);g.classList.toggle('active',c.id==q('#sender').value);g.classList.toggle('received',got.has(c.id));g.classList.toggle('stopped',c.stopped)})}
+function updateStopped(){
+  cars.forEach(c=>c.stopped=false);
+  if(!crashed)return;
+  const accident=cars[crashed-1];
+  if(!accidentHandled){
+    // Every follower leaves the accident lane, choosing the adjacent lane with
+    // the greatest clearance from other cars.
+    cars.filter(c=>c.id!==accident.id&&c.lane===accident.lane&&c.t<accident.t).forEach(c=>{
+      const options=[c.lane-1,c.lane+1].filter(lane=>lane>=0&&lane<3);
+      const clearance=lane=>{const candidate=at({...c,lane}),distances=cars.filter(other=>other.id!==c.id&&other.lane===lane).map(other=>Math.hypot(at(other).x-candidate.x,at(other).y-candidate.y));return distances.length?Math.min(...distances):Infinity};
+      const safeOptions=options.filter(lane=>clearance(lane)>=58);
+      // Always leave the accident lane. If traffic is dense, choose the lane
+      // with the largest available gap and let the traffic controller slow it.
+      c.lane=(safeOptions.length?safeOptions:options).sort((a,b)=>clearance(b)-clearance(a))[0];laneChanges++;
+    });
+    accidentHandled=true;
+  }
+  // The accident vehicle remains stopped. Any follower that could not change
+  // lane remains stopped in its original lane.
+  accident.stopped=true;
+  let a=at(accident);crashMark.setAttribute('transform',`translate(${a.x} ${a.y-37})`);
+}
+function avoidOverlap(dt){
+  // Cars change into a clear adjacent lane. If neither lane is clear, they
+  // slow down but continue moving; only the crashed vehicle itself stops.
+  const safeGap=58;
+  for(let pass=0;pass<cars.length;pass++)cars.forEach(c=>{
+    if(c.stopped)return;
+    const here=at(c),direction={x:Math.cos(here.r*Math.PI/180),y:Math.sin(here.r*Math.PI/180)};
+    const tooClose=cars.some(other=>{
+      if(other.id===c.id||other.lane!==c.lane)return false;
+      const p=at(other),dx=p.x-here.x,dy=p.y-here.y;
+      return dx*direction.x+dy*direction.y>0&&Math.hypot(dx,dy)<safeGap+c.v*dt;
+    });
+    if(tooClose){
+      const alternatives=[c.lane-1,c.lane+1].filter(lane=>lane>=0&&lane<3);
+      const clearLane=alternatives.find(lane=>{const candidate=at({...c,lane});return !cars.some(other=>other.id!==c.id&&other.lane===lane&&Math.hypot(at(other).x-candidate.x,at(other).y-candidate.y)<safeGap)});
+      if(clearLane!==undefined)c.lane=clearLane;else c.speedScale=Math.min(c.speedScale,.2);
+    }
+  });
+}
+function frame(n){let d=n-last;last=n;cars.forEach(c=>c.speedScale=1);updateStopped();avoidOverlap(d);cars.forEach(c=>{if(!c.stopped)c.t=(c.t+c.v*c.speedScale*d)%1});updateStopped();avoidOverlap(0);draw();requestAnimationFrame(frame)}
+function animate(m){got.clear();let to=m.targets==='all'?cars.map(c=>c.id).filter(x=>x!=m.sender):m.targets;q('#status').textContent=`${m.source||'Dashboard'}: Car ${m.sender} sent “${m.text}”`;to.forEach((id,i)=>setTimeout(()=>{let a=at(cars[m.sender-1]),b=at(cars[id-1]),l=E('line',{class:'signal',x1:a.x,y1:a.y,x2:a.x,y2:a.y});svg.append(l);l.animate([{x2:a.x,y2:a.y},{x2:b.x,y2:b.y,opacity:0}],{duration:650,fill:'forwards'}).onfinish=()=>l.remove();got.add(id);draw()},i*180))}
+q('#mode').onchange=()=>q('#chosen').classList.toggle('show',q('#mode').value==='selected');q('#send').onclick=()=>{let targets=q('#mode').value==='all'?'all':q('#targets').value.split(',').map(x=>+x.trim()).filter(x=>x>=1&&x<=10&&x!=q('#sender').value);fetch('/api/messages',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sender:+q('#sender').value,targets,text:q('#text').value,source:'Dashboard'})})};
+q('#crash').onclick=()=>{crashed=+q('#accident').value;accidentHandled=false;laneChanges=0;if(crashMark)crashMark.remove();crashMark=E('g',{id:'crash-mark'});crashMark.append(E('circle',{class:'crash',r:13}));let t=E('text',{class:'crash-label',x:0,y:4});t.textContent='!';crashMark.append(t);svg.append(crashMark);updateStopped();q('#status').textContent=`Accident at Car ${crashed}. ${laneChanges} following car(s) moved to another lane.`;draw()};
+q('#clear').onclick=()=>{crashed=null;accidentHandled=false;cars.forEach(c=>c.stopped=false);if(crashMark)crashMark.remove();crashMark=null;q('#status').textContent='Accident cleared. All simulated cars are moving.';draw()};
+let e=new EventSource('/events');e.onopen=()=>q('#status').textContent='Connected. Cars are driving in three lanes.';e.onmessage=x=>animate(JSON.parse(x.data));e.onerror=()=>q('#status').textContent='Waiting for message hub…';draw();requestAnimationFrame(frame);
+</script></body></html>
